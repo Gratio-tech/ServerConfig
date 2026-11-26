@@ -7,8 +7,11 @@
 ## Структура файлов
 
 * `deploy.sh` — основной скрипт (поддерживает локальный и удаленный запуск).
+* `setup_ssh.sh` — модуль настройки SSH (порт, ключи, запрет пароля/root, чистка `.d`).
 * `setup_nginx.sh` — модуль настройки Nginx.
 * `setup_firewall.sh` — модуль настройки Firewall.
+* `configure_runner.py` — пост-настройка GitLab Runner и DNS для Docker.
+* `custom-motd.sh` — шаблон приветствия SSH (MOTD).
 * `utils.sh` — общие функции и валидация.
 * `configs` — папка с конфигами:
 * `cheatsheets` — папка с подсказками для [cheat](https://github.com/cheat/cheat)
@@ -19,9 +22,10 @@
 
 * **Модульность**: Возможность пропустить базовую настройку и запустить только нужные этапы (Nginx, Firewall).
 * **Remote Deploy**: Автоматическое копирование проекта и запуск на удаленном сервере одной командой.
-* **Security**: Смена порта SSH, Fail2Ban, настройка Firewall (UFW/Firewalld) с поддержкой сокращений (`a`/`d`).
+* **Security**: Смена порта SSH, добавление ключей в `authorized_keys`, отключение входа по паролю и по root, удаление дроп-инов `/etc/ssh/*.d`, Fail2Ban, настройка Firewall (UFW/Firewalld) с поддержкой сокращений (`a`/`d`).
 * **System**: Hostname, Timezone, IPv6 off, оптимизация `journald`, интерактивный Swap.
-* **Software**: Установка Docker, Nginx, NVM, Certbot, подсказки с [cheat](https://github.com/cheat/cheat)
+* **Software**: Установка Docker, Nginx, NVM, Certbot, GitLab Runner, подсказки с [cheat](https://github.com/cheat/cheat)
+* **GitLab Runner**: Автонастройка docker-executor (`allowed_pull_policies`, `tls_verify = false`, проброс `docker.sock`) и DNS для Docker в `/etc/docker/daemon.json`.
 
 ---
 
@@ -92,6 +96,32 @@ cheatsheets/en/nginx
 
 ---
 
+## SSH (`setup_ssh.sh`)
+
+Модуль запускается из `deploy.sh` и спрашивает:
+
+* новый порт SSH (по умолчанию `8777`);
+* удалять ли дроп-ины `/etc/ssh/ssh_config.d` и `/etc/ssh/sshd_config.d` вместе с их `Include` в основных конфигах;
+* добавить ли новый публичный ключ в `authorized_keys` (существующие ключи показываются с отпечатками и комментариями);
+* отключать ли вход по паролю (`PasswordAuthentication no`, `PermitEmptyPasswords no`, `KbdInteractiveAuthentication no`); если ключей не найдено, потребуется отдельное подтверждение;
+* запрещать ли вход root по ssh (`PermitRootLogin no`).
+
+Перед изменениями конфиги копируются в `/etc/ssh/serverconfig-backup.*`, применяются только после проверки `sshd -t`, а при ошибке перезапуска восстанавливаются из копии. После успеха копия удаляется.
+
+Если отказаться от удаления `.d`, в них останутся действующие директивы: `Port` в sshd складывается, поэтому при наличии своего порта в дроп-ине sshd будет слушать оба.
+
+## GitLab Runner и DNS для Docker
+
+Ставится из официального репозитория GitLab. После стандартной регистрации `configure_runner.py` смотрит executor в `/etc/gitlab-runner/config.toml` и, если это `docker`, дописывает в `[runners.docker]`:
+
+* `allowed_pull_policies = ["always", "if-not-present"]`;
+* `tls_verify = false`;
+* `/var/run/docker.sock:/var/run/docker.sock` в `volumes`.
+
+> `docker.sock` даёт заданиям GitLab Runner права root на этом хосте — используйте только на доверенных серверах.
+
+Дополнительно в `/etc/docker/daemon.json` прописываются DNS основного интерфейса (плюс `8.8.8.8` и `1.1.1.1`) и `dns-opts` с таймаутами. Если контейнеры не резолвят имена — проверьте этот файл; напоминание выводится в MOTD.
+
 ## Возможные проблемы
 При попытке запуска скрипта на хосте:
 ```bash
@@ -101,5 +131,5 @@ cheatsheets/en/nginx
 
 Для смены переносов строк на LF прямо на сервере запустите в папке куда копировали скрипт:
 ```bash
-sed -i 's/\r$//' deploy.sh setup_firewall.sh setup_nginx.sh utils.sh
+sed -i 's/\r$//' deploy.sh setup_ssh.sh setup_firewall.sh setup_nginx.sh utils.sh custom-motd.sh
 ```

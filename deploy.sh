@@ -8,9 +8,6 @@ SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 TIMEZONE="Europe/Moscow"
 MOTD_TEMPLATE="$SCRIPT_DIR/custom-motd.sh"
 
-export NEW_SSH_PORT=8777 # Дефолт, если пропустим настройку
-export SSH_SERV="ssh" # На Debian/Ubuntu обычно ssh
-
 # Подгружаем утилиты из подпапки
 if [ -f "$SCRIPT_DIR/utils.sh" ]; then
     source "$SCRIPT_DIR/utils.sh"
@@ -19,37 +16,8 @@ else
     exit 1
 fi
 
-detect_ssh_service() {
-    SSH_SERV="ssh"
-
-    if ! command -v systemctl >/dev/null 2>&1; then
-        return 0
-    fi
-
-    if systemctl list-unit-files sshd.service 2>/dev/null | grep -q '^sshd.service'; then
-        SSH_SERV="sshd"
-    elif systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh.service'; then
-        SSH_SERV="ssh"
-    fi
-
-    export SSH_SERV
-}
-
-restart_ssh_service() {
-    echo "Проверка конфигурации SSH..."
-
-    local sshd_bin
-    sshd_bin="$(command -v sshd || echo /usr/sbin/sshd)"
-
-    if "$sshd_bin" -t; then
-        detect_ssh_service
-        echo "Перезапуск сервиса $SSH_SERV на порту $NEW_SSH_PORT..."
-        systemctl restart "$SSH_SERV"
-    else
-        echo "КРИТИЧЕСКАЯ ОШИБКА: конфиг SSH поврежден. Перезапуск отменен."
-        exit 1
-    fi
-}
+# Если настройка SSH пропущена, используем действующий порт для файрвола/fail2ban.
+export NEW_SSH_PORT="$(get_current_ssh_port)"
 
 remote_deploy() {
     read -p "Введите IP сервера: " REMOTE_IP
@@ -70,7 +38,7 @@ remote_deploy() {
     # На всякий случай заменяем CRLF во всех файлах, если такие были после обновления скрипта
     ssh -p "$REMOTE_PORT" "$REMOTE_USER@$REMOTE_IP" "
         cd $REMOTE_DIR &&
-        find . -type f \( -name '*.sh' -o -name '*.conf' \) -exec sed -i 's/\r$//' {} +
+        find . -type f \( -name '*.sh' -o -name '*.conf' -o -name '*.py' \) -exec sed -i 's/\r$//' {} +
     "
 
     echo "Запуск скрипта на удаленном сервере..."
@@ -96,25 +64,12 @@ fi
 
 if [ "$EUID" -ne 0 ]; then echo "Требуются права root"; exit 1; fi
 
-detect_ssh_service
-
 setup_base() {
     echo "----- Базовая настройка ОС -----"
 
     NEW_HOSTNAME=""
     while [ -z "$NEW_HOSTNAME" ]; do
         read -p "Введите имя хоста (hostname): " NEW_HOSTNAME
-    done
-
-    while true; do
-        read -p "Введите новый порт SSH [1-65535, default: 8777]: " input_port
-        input_port=${input_port:-8777}
-        if validate_range "$input_port" 1 65535; then
-            export NEW_SSH_PORT=$input_port
-            break
-        else
-            echo "Ошибка: введите число от 1 до 65535."
-        fi
     done
 
     hostnamectl set-hostname "$NEW_HOSTNAME"
@@ -127,30 +82,8 @@ setup_base() {
 
     timedatectl set-timezone "$TIMEZONE"
 
-    # Настройка sshd_config
-    local ssh_conf="/etc/ssh/sshd_config"
-
-    # Очищаем старые записи порта (как закомментированные, так и нет)
-    # и дублирующиеся параметры, игнорируя пробелы в начале строк.
-    sed -i '/^[[:space:]]*#\?Port[[:space:]]/d' "$ssh_conf"
-    sed -i '/^[[:space:]]*MaxAuthTries/d' "$ssh_conf"
-    sed -i '/^[[:space:]]*ClientAliveInterval/d' "$ssh_conf"
-    sed -i '/^[[:space:]]*ClientAliveCountMax/d' "$ssh_conf"
-
-    # Безопасное добавление настроек в начало файла.
-    # Это исключает проблему склеивания строк без EOF-переноса
-    # и гарантирует, что параметры не окажутся внутри блока Match в конце файла.
-    {
-        echo "Port $NEW_SSH_PORT"
-        echo "MaxAuthTries 3"
-        echo "ClientAliveInterval 40"
-        echo "ClientAliveCountMax 5"
-        cat "$ssh_conf"
-    } > "${ssh_conf}.tmp" && mv "${ssh_conf}.tmp" "$ssh_conf"
-
-    chmod 644 "$ssh_conf"
-    # Ребутим SSH для применения порта
-    restart_ssh_service
+    bash "$SCRIPT_DIR/setup_ssh.sh"
+    export NEW_SSH_PORT="$(get_current_ssh_port)"
 }
 
 remove_old_users() {
@@ -379,6 +312,73 @@ EOF
     echo "cheat настроен. Проверка: cheat nginx"
 }
 
+setup_gitlab_runner() {
+    echo "----- GitLab Runner -----"
+    if ! command -v gitlab-runner >/dev/null 2>&1; then
+        local installer
+        apt install -y ca-certificates curl
+        installer=$(mktemp)
+        # Официальный репозиторий GitLab Runner для Debian/Ubuntu.
+        if ! curl -fsSL https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh -o "$installer"; then
+            rm -f "$installer"
+            return 1
+        fi
+        if ! bash "$installer"; then
+            rm -f "$installer"
+            return 1
+        fi
+        rm -f "$installer"
+        apt install -y gitlab-runner
+    else
+        echo "GitLab Runner уже установлен."
+    fi
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        apt install -y python3
+    fi
+
+    if ask_yn "Настроить GitLab Runner (стандартная регистрация)?" "y"; then
+        # Без собственных вопросов о URL/token/executor: штатный мастер GitLab.
+        gitlab-runner register
+        python3 "$SCRIPT_DIR/configure_runner.py" runners /etc/gitlab-runner/config.toml
+        configure_runner_dns
+    fi
+}
+
+configure_runner_dns() {
+    local iface dns_values dns ip_value
+    local -a host_dns=()
+    iface=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    if [ -z "$iface" ]; then
+        iface=$(ip -6 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    fi
+
+    # resolved обычно знает реальные DNS даже при 127.0.0.53 в resolv.conf.
+    dns_values=""
+    if [ -n "$iface" ] && command -v resolvectl >/dev/null 2>&1; then
+        dns_values=$(resolvectl dns "$iface" 2>/dev/null | sed -n 's/^[^:]*: //p' || true)
+    fi
+    if [ -z "$dns_values" ] && [ -n "$iface" ] && command -v nmcli >/dev/null 2>&1; then
+        # nmcli печатает значения через запятую и может выдать пустые строки.
+        dns_values=$(nmcli -g IP4.DNS,IP6.DNS device show "$iface" 2>/dev/null | tr ',' ' ' || true)
+    fi
+    if [ -z "$dns_values" ] && [ -f /run/systemd/resolve/resolv.conf ]; then
+        dns_values=$(awk '$1 == "nameserver" { print $2 }' /run/systemd/resolve/resolv.conf)
+    fi
+    if [ -z "$dns_values" ]; then
+        dns_values=$(awk '$1 == "nameserver" { print $2 }' /etc/resolv.conf)
+    fi
+    while read -r dns; do
+        for ip_value in $dns; do
+            if [ -n "$ip_value" ]; then
+                host_dns+=("$ip_value")
+            fi
+        done
+    done <<< "$dns_values"
+
+    echo "Основной интерфейс: ${iface:-не определён}; DNS Docker будут дополнены 8.8.8.8 и 1.1.1.1."
+    python3 "$SCRIPT_DIR/configure_runner.py" dns /etc/docker/daemon.json "${host_dns[@]}"
+}
 
 setup_fail2ban() {
     echo "----- Настройка fail2ban -----"
@@ -462,7 +462,7 @@ install_packages() {
     apt update && apt upgrade -y
     apt install -y net-tools
 
-    for pkg in nginx docker unzip certbot fail2ban nvm cheat; do
+    for pkg in nginx docker unzip certbot fail2ban nvm cheat gitlab-runner; do
         if ask_yn "Установить $pkg?" "n"; then
             if [ "$pkg" == "nvm" ]; then
                 curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.5/install.sh | bash
@@ -472,14 +472,17 @@ install_packages() {
                 install_certbot
             elif [ "$pkg" == "cheat" ]; then
                 install_cheat
+            elif [ "$pkg" == "gitlab-runner" ]; then
+                setup_gitlab_runner
             elif [ "$pkg" == "docker" ]; then
                 curl -fsSL https://get.docker.com -o get-docker.sh && sh get-docker.sh && rm get-docker.sh
 
-                # Создаем пустой JSON объект с настройками демона (часто нужно для DNS внутри контейнера)
-                # Важно: это перезаписывает существующий /etc/docker/daemon.json.
+                # Не затираем существующие настройки, в том числе DNS GitLab Runner.
                 mkdir -p /etc/docker
-                echo "Для Docker daemon будут установлены DNS 8.8.8.8 и 1.1.1.1"
-                echo '{ "dns": ["8.8.8.8", "1.1.1.1"] }' > /etc/docker/daemon.json
+                if [ ! -f /etc/docker/daemon.json ]; then
+                    echo "Для Docker daemon будут установлены DNS 8.8.8.8 и 1.1.1.1"
+                    echo '{ "dns": ["8.8.8.8", "1.1.1.1"] }' > /etc/docker/daemon.json
+                fi
                 systemctl restart docker
             elif [ "$pkg" == "fail2ban" ]; then
                 setup_fail2ban
@@ -489,7 +492,6 @@ install_packages() {
         fi
     done
 }
-
 
 if ask_yn "Выполнить базовую настройку (Hostname, SSH, Swap, IPv6 disable, Packages)?" "y"; then
     setup_base
@@ -507,7 +509,6 @@ fi
 if ask_yn "Обновить стандартное приветствие SSH MOTD?" "y"; then
     setup_motd
 fi
-
 
 if ask_yn "Настроить Nginx?" "y"; then
     bash "$SCRIPT_DIR/setup_nginx.sh"

@@ -109,6 +109,10 @@ if [ -f /var/run/reboot-required ]; then
     [ -f /var/run/reboot-required.pkgs ] && cat /var/run/reboot-required.pkgs
 fi
 
+if [ -r /etc/docker/daemon.json ] && grep -q '"dns"' /etc/docker/daemon.json 2>/dev/null; then
+    printf '\nЕсли не резолвятся хосты в контейнерах, проверьте DNS и /etc/docker/daemon.json\n'
+fi
+
 # __CUSTOM_USER_BLOCK_START__
 echo ""
 echo "--------------------------------------------------"
